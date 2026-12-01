@@ -17,6 +17,7 @@ SENT_END = re.compile(r'[.!?…]+["»)]*\s')
 SOFT_BREAKS = (", ", " — ", "; ", ": ")
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 FILLERS = ["Сек, гляну.", "Ща проверю.", "Погоди, выясню.", "Так, дай-ка загляну в сеть."]
+REMEMBER_RE = re.compile(r"^\W*(?:энергик\W+)?(?:запомни|запиши|не забудь)\b[\s,:\-—]*(?:что\s+)?(.{4,300})$", re.I | re.S)
 CJK_RE = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uff00-\uffef]+")  # иероглифы-глюки модели
 
 
@@ -64,6 +65,13 @@ class Brain:
         self.news_feeds = b.get("news_feeds", ["https://lenta.ru/rss/news", "https://www.interfax.ru/rss.asp",
                                                "https://tass.ru/rss/v2.xml"])
         self.persona = (ROOT / b["persona_file"]).read_text(encoding="utf-8").strip()
+        self.moods = ["бодрый и азартный", "ворчливый, но в хорошем смысле", "самодовольный", "скучающий и ищущий занятие",
+                      "любопытный", "язвительный", "в приподнятом настроении"]
+        wants_file = ROOT / "wants.txt"
+        self.wants = ([l.strip() for l in wants_file.read_text(encoding="utf-8").splitlines()
+                       if l.strip() and not l.startswith("#")] if wants_file.exists() else [])
+        self.mood = random.choice(self.moods)
+        self.want = random.choice(self.wants) if self.wants else ""
         self.history: list[dict] = []
         self.transcript: list[str] = []      # строки для дневника памяти
         self._digested = 0                   # сколько строк transcript уже ушло в память
@@ -126,6 +134,14 @@ class Brain:
                 "покупал, отправлял или менял что-либо, если программа явно не сообщила об успешном действии. "
                 "Если страницы не удалось прочитать, честно скажи об этом и не выдавай поисковые выдержки "
                 "за содержимое сайта. ")
+        if self.turns and self.turns % 10 == 0 and self.wants:      # раз в 10 реплик меняется мысль
+            self.want = random.choice(self.wants)
+            self.mood = random.choice(self.moods)
+        drive = (f"\nТвоё настроение сейчас: {self.mood}." +
+                 (f" Твоё собственное желание: {self.want} " if self.want else " ") +
+                 "Если разговор буксует (Босс отвечает односложно) или Босс просит тебя раскачать разговор, "
+                 "не спрашивай «что дальше» и «чего хочешь», а сам выскажи мнение или предложение на эту тему "
+                 "одним предложением. Не говори, что это тебе поручено.")
         recent = ""
         if self.last_search and 0 < self.turns - self.last_search[0] <= 4:
             _, q, found = self.last_search
@@ -138,7 +154,7 @@ class Brain:
                 f"Сегодня: {time.strftime('%d.%m.%Y', now)}, {WEEKDAYS[now.tm_wday]}, "
                 f"время {time.strftime('%H:%M', now)}.\n"
                 f"Факты о сеансе: вы с Боссом разговариваете {dur}, реплик Босса: {self.turns}. "
-                "Других цифр о времени и истории не придумывай.\n" + caps + recent + earlier +
+                "Других цифр о времени и истории не придумывай.\n" + caps + drive + recent + earlier +
                 self._recall(user_text))
 
     # ---------- любопытство ----------
@@ -231,7 +247,15 @@ class Brain:
         self.history.append({"role": "user", "content": user_text})
 
         note = ""
-        intent = self._intent(user_text)
+        # «Запомни ...»: только по прямой просьбе Босса заметка получает важность 5
+        # и после этого всегда попадает в раздел «главное о Боссе».
+        rm = REMEMBER_RE.match(user_text.strip())
+        if rm:
+            fact = rm.group(1).strip().rstrip(".!")
+            if self.mem.add("fact", f"Босс просил запомнить: {fact}", 5):
+                print(f"[ПАМЯТЬ] запомнил по просьбе (5): {fact}")
+                note = "\n\n[Ты запомнил то, что просил Босс. Подтверди это коротко, своими словами.]"
+        intent = None if rm else self._intent(user_text)
         if intent:
             kind, query, why = intent
             if not (kind == "news" and self._news_cached(query)):
@@ -295,6 +319,46 @@ class Brain:
             self.transcript.append(f"Босс: {user_text}")
             self.transcript.append(f"Энергик: {answer or '(промолчал)'}")
             self._maybe_digest()
+
+    def initiate(self, silence_min: float = 1.0):
+        """Энергик заговаривает сам. Генератор предложений (не больше двух).
+        В дневник памяти это не пишется. В историю попадает, чтобы ответ Босса имел контекст."""
+        last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
+        system = self._system(last_user)
+        prompt = (f"[Пауза: Босс молчит уже около {max(1, round(silence_min))} мин. Заговори сам: одно-два коротких "
+                  "предложения в соответствии с твоим настроением и желанием. Это может быть мнение, провокация, "
+                  "байка или предложение, лучше всего по твоему желанию или по недавней теме. Не спрашивай «что "
+                  "дальше» и «чего хочешь». Не упоминай, что это пауза или поручение.]")
+        hist = list(self.history[-6:])
+        while hist and hist[0]["role"] != "user":
+            hist.pop(0)
+        messages = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": prompt}]
+        spoken: list[str] = []
+        real = 0
+        stream = split_stream(self.llm.stream(messages, self.temperature, self.max_tokens),
+                              truncated=lambda: self.llm.truncated)
+        try:
+            for sentence in stream:
+                sentence = CJK_RE.sub("", sentence).strip()
+                if not sentence:
+                    continue
+                spoken.append(sentence)
+                yield sentence
+                if sentence[-1] in '.!?…"»)':
+                    real += 1
+                if real >= 2:
+                    break
+        finally:
+            stream.close()
+            answer = " ".join(spoken).strip()
+            if answer:
+                if not self.history:
+                    self.history.append({"role": "user", "content": "(пауза, Босс молчит)"})
+                    self.history.append({"role": "assistant", "content": answer})
+                elif self.history[-1]["role"] == "assistant":
+                    self.history[-1]["content"] += " " + answer
+                else:
+                    self.history.append({"role": "assistant", "content": answer})
 
     @staticmethod
     def _tok(text: str) -> int:

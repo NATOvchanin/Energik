@@ -64,11 +64,17 @@ def _flag_missing_price(facts: str, question: str) -> str:
     return facts
 
 
+ASK_RE = re.compile(r"\?|поиск|поищ|найд[иё]|найти|загугл|погугл|^\W*(?:кто|что|где|когда|сколько|почему|зачем|как|какой|какая|какие|какое|куда|откуда|правда ли|есть ли|можно ли|найди|поищи|загугли|посмотри|ищи|проверь|узнай)\b", re.I)
+PAGE_REF = re.compile(r"страниц|сайт|стать[юяеи]|статье|вкладк|ссылк|что там\b|что (?:на ней )?написан|что пишут", re.I)
+
+
 def decide(llm, user_text: str, history: list[dict], page_state: str | None = None):
     """Возвращает (вид, запрос) или None. Вид: 'who', 'search', 'news'."""
     words = re.findall(r"\w+", user_text)
     if len(words) < 3:
         return None  # «ну», «ещё», «угу»: тут думать не о чем
+    if not ASK_RE.search(user_text):
+        return None  # утверждение или реплика в споре: сам в сеть не ходим, только по вопросу или просьбе
     ctx = "\n".join(("Босс: " if m["role"] == "user" else "Энергик: ") + m["content"][:200]
                     for m in history[-4:]) or "(разговор только начался)"
     if page_state:
@@ -87,7 +93,11 @@ def decide(llm, user_text: str, history: list[dict], page_state: str | None = No
     if re.search(r"энергик|тебя зовут|как тебя", query, re.I):
         return None  # про самого себя Энергик знает без интернета
     if action == "continue" and page_state:
-        return action, "текущая страница"
+        # «continue» только если Босс явно говорит про открытую страницу: маленькая модель путает
+        # его с обычным уточняющим вопросом и тащит в ответ текст чужой страницы
+        if PAGE_REF.search(user_text):
+            return action, "текущая страница"
+        return None
     if action in ("who", "search", "news") and (len(query) >= 3):
         return action, query
     return None

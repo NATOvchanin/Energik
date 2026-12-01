@@ -11,6 +11,7 @@ import torch
 import devices
 
 SR = 16000
+IDLE = "\x00idle"   # listen() вернёт это, если idle_cb решил, что пора заговорить самому
 CHUNK = 512  # Silero VAD требует ровно 512 отсчётов при 16 кГц (32 мс)
 CHUNK_MS = CHUNK * 1000 / SR
 
@@ -100,7 +101,7 @@ class Ears:
                 break
 
     # ---------- главный метод ----------
-    def listen(self) -> str | None:
+    def listen(self, idle_cb=None) -> str | None:
         """
         Ждёт фразу, возвращает текст. None = шум/пустота/галлюцинация.
         Конец фразы определяется в два шага: пауза 0.7 с -> быстро распознаём -> если мысль закончена
@@ -113,9 +114,14 @@ class Ears:
         silence = 0
         pending = None            # (текст, во сколько чанков тишины закончить ожидание)
         self.vad.reset_states()
+        next_idle_check = time.time() + 1.0
 
         while True:
             chunk = self.q.get()
+            if idle_cb is not None and not in_speech and time.time() >= next_idle_check:
+                next_idle_check = time.time() + 1.0
+                if idle_cb():
+                    return IDLE
             with torch.no_grad():
                 prob = self.vad(torch.from_numpy(chunk), SR).item()
             if not in_speech:

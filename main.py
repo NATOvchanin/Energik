@@ -65,7 +65,7 @@ def main() -> None:
     cfg = config.load(profile)
     import llm
     from brain import Brain
-    from ears import Ears
+    from ears import IDLE, Ears
     from memory import Memory
     from speaker import Speaker
     from voice import Voice
@@ -90,12 +90,59 @@ def main() -> None:
 
     print("Слушаю. Говори в микрофон (Ctrl+C для выхода).\n")
     replies = 0
+
+    # ---- инициатива: Энергик иногда сам заговаривает в паузе ----
+    ini = cfg.get("initiative", {})
+    ini_on = bool(ini.get("enabled", True))
+    user_silence_s = float(ini.get("user_silence_s", 60))       # Босс молчит не меньше
+    energik_silence_s = float(ini.get("energik_silence_s", 90)) # и сам Энергик не говорил не меньше
+    min_gap_s = float(ini.get("min_gap_s", 120))                # не чаще одной реплики за это время
+    max_unanswered = int(ini.get("max_unanswered", 2))          # после стольких без ответа замолкает
+    st = {"user": time.time(), "en": time.time(), "init": 0.0, "unanswered": 0, "quiet": False}
+
+    def idle_cb() -> bool:
+        if not ini_on or st["quiet"] or st["unanswered"] >= max_unanswered:
+            return False
+        now = time.time()
+        return (now - st["user"] >= user_silence_s and now - st["en"] >= energik_silence_s
+                and now - st["init"] >= min_gap_s)
     try:
         while True:
-            text = ears.listen()
+            text = ears.listen(idle_cb)
+            if text == IDLE:
+                silence_min = (time.time() - st["user"]) / 60
+                print("   [ИНИЦИАТИВА] пауза, Энергик заговаривает сам")
+                speaker.start_utterance()
+                try:
+                    for sentence in brain.initiate(silence_min):
+                        speaker.say(sentence)
+                except Exception as e:
+                    print(f"[МОЗГ] Ошибка инициативы: {e}")
+                speaker.wait_done()
+                ears.flush()
+                st["init"] = st["en"] = time.time()
+                st["unanswered"] += 1
+                continue
             if not text:
                 continue
             t_heard = time.time()
+            st["user"] = t_heard
+            st["unanswered"] = 0
+            low0 = text.lower().strip(" .!?,")
+            if low0 in {"помолчи", "тихий режим", "молчи", "не говори сам"}:
+                st["quiet"] = True
+                speaker.say("Молчу. Сам заговаривать не буду.")
+                speaker.wait_done()
+                ears.flush()
+                st["en"] = time.time()
+                continue
+            if low0 in {"можешь говорить", "говори сам", "разговорный режим", "можешь говорить сам"}:
+                st["quiet"] = False
+                speaker.say("Наконец-то. Теперь я снова могу вставлять слово сам.")
+                speaker.wait_done()
+                ears.flush()
+                st["en"] = time.time()
+                continue
             print(f"Ты: {text}   [распознавание: {ears.last_asr_s:.2f} с]")
             low = text.lower().strip(" .!?,")
             if low in EXIT_WORDS:
@@ -126,6 +173,7 @@ def main() -> None:
                       f"первый звук: {speaker.first_play_ts - t_heard:.2f} с, "
                       f"предложений: {n}")
             ears.flush()  # не слушаем самого себя
+            st["en"] = time.time()
             replies += 1
             if replies % 5 == 0:
                 print(f"   [РЕСУРСЫ] видеопамять: {gpu_memory()}, оперативка: {ram_usage()}")
