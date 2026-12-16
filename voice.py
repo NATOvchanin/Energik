@@ -10,6 +10,7 @@ import torch
 import devices
 import effects
 from config import MODELS_DIR
+from translit_en import latin_to_ru
 
 try:
     from pedalboard import time_stretch
@@ -28,7 +29,7 @@ def _download(url, path):
 
 def clean_text(text: str) -> str:
     """Silero не читает цифры и ЗАГЛАВНЫЕ, поэтому подготавливаем текст."""
-    t = text.strip()
+    t = latin_to_ru(text.strip())  # английские слова -> кириллица
     # слова ЗАГЛАВНЫМИ буквами (БОСС) превращаем в обычные
     t = re.sub(r"\b[А-ЯЁ]{3,}\b", lambda m: m.group().lower(), t)
 
